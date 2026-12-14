@@ -1,0 +1,51 @@
+{
+  "stores": [
+    {
+      "name": "CAS_MAIN",
+      "compression": {
+        "compression_algorithm": { "lz4": {} },
+        "backend": {
+          "fast_slow": {
+            "bypass_dedup_threshold_bytes": "64mb",
+            "fast": {
+              "memory": { "eviction_policy": { "max_bytes": "4gb" } }
+            },
+            "slow": {
+              "filesystem": {
+                "content_path": "/srv/nativelink/cache/cas/content",
+                "temp_path": "/srv/nativelink/cache/cas/tmp",
+                "eviction_policy": { "max_bytes": "900gb", "max_count": 6000000 }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "AC_MAIN",
+      "filesystem": {
+        "content_path": "/srv/nativelink/cache/ac/content",
+        "temp_path": "/srv/nativelink/cache/ac/tmp",
+        "eviction_policy": { "max_bytes": "20gb" }
+      }
+    }
+  ],
+  "servers": [
+    {
+      "listener": {
+        "http": {
+          "socket_address": "0.0.0.0:50051",
+          "max_decoding_message_size": "16mb"
+        }
+      },
+      "services": {
+        "cas": [{ "instance_name": "", "cas_store": "CAS_MAIN" }],
+        "ac": [{ "instance_name": "", "ac_store": "AC_MAIN" }],
+        "capabilities": [{ "instance_name": "" }],
+        "bytestream": [{ "instance_name": "", "cas_store": "CAS_MAIN" }],
+        "health": {}
+      }
+    }
+  ],
+  "global": { "max_open_files": 65536 }
+}

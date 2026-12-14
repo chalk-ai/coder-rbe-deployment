@@ -1,0 +1,202 @@
+#!/bin/bash
+set -euo pipefail
+exec 9>/run/lock/nativelink-startup.lock
+flock 9
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get -q -o Acquire::Retries=5 update
+apt-get -qy -o Acquire::Retries=5 -o DPkg::Lock::Timeout=120 install --no-install-recommends \
+  ca-certificates curl python3 libatomic1 xfsprogs xz-utils
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fetch() {
+  curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+    --connect-timeout 15 --output "$tmp/$2" "$1"
+  printf '%s  %s\n' "$3" "$tmp/$2" | sha256sum --check --status
+}
+
+mount_disk() {
+  local device="/dev/disk/by-id/google-$1" mount_dir="$2" fs="$3" current uuid
+  udevadm settle --timeout=60 --exit-if-exists="$device"
+  [[ -b "$device" ]]
+
+  # Refuse to overwrite a disk with any known signature or partition table.
+  if [[ -z "$(wipefs --noheadings --output TYPE "$device")" ]]; then
+    "mkfs.$fs" "$device"
+  fi
+  [[ "$(blkid -s TYPE -o value "$device")" == "$fs" ]]
+  uuid=$(blkid -s UUID -o value "$device")
+  mkdir -p "$mount_dir"
+  current=$(findmnt --fstab --noheadings --output SOURCE --mountpoint "$mount_dir") || current=""
+  if [[ -z "$current" ]]; then
+    printf 'UUID=%s %s %s defaults,nofail 0 0\n' "$uuid" "$mount_dir" "$fs" >> /etc/fstab
+    systemctl daemon-reload
+  else
+    [[ "$current" == "UUID=$uuid" ]]
+  fi
+  mountpoint -q "$mount_dir" || mount "$mount_dir"
+  [[ "$(findmnt --noheadings --output UUID --mountpoint "$mount_dir")" == "$uuid" ]]
+}
+
+%{ if run_control ~}
+mount_disk cache /srv/nativelink/cache xfs
+%{ endif ~}
+%{ for worker, config in workers ~}
+mount_disk worker-${worker} /srv/nativelink/worker-${worker} ext4
+%{ endfor ~}
+
+install -d -m 0755 /etc/nativelink /etc/nix /nix
+
+write_config() {
+  printf '%s' "$2" | base64 --decode > "/etc/nativelink/$1"
+  chmod 0644 "/etc/nativelink/$1"
+}
+%{ if run_control ~}
+write_config cache.json5 '${cache_config}'
+write_config scheduler.json5 '${scheduler_config}'
+%{ endif ~}
+%{ if length(workers) > 0 ~}
+write_config nix-paths.txt '${nix_paths}'
+write_config gcs-proxy.py '${gcs_proxy}'
+%{ endif ~}
+%{ for worker, config in workers ~}
+write_config worker-${worker}.json5 '${config}'
+%{ endfor ~}
+
+if [[ ! -x /usr/local/bin/nativelink ]] || ! grep -Fxq '1.6.7' /etc/nativelink/version 2>/dev/null; then
+  fetch https://github.com/TraceMachina/nativelink/releases/download/v1.6.7/nativelink-1.6.7-x86_64-unknown-linux-musl.tar.gz \
+    nativelink.tar.gz cb6c2da6f3f51023a45e5b85d3dc3971cd103007a160e93933356fdc0dfc2682
+  tar -xzf "$tmp/nativelink.tar.gz" -C "$tmp"
+  install -m 0755 "$tmp/nativelink" /usr/local/bin/nativelink
+  echo 1.6.7 > /etc/nativelink/version
+fi
+
+%{ if length(workers) > 0 ~}
+cat > /etc/nix/nix.conf <<'NIX'
+build-users-group =
+experimental-features = nix-command
+sandbox = false
+NIX
+export HOME=/root
+if [[ ! -x /root/.nix-profile/bin/nix && ! -x /nix/var/nix/profiles/default/bin/nix ]]; then
+  fetch https://releases.nixos.org/nix/nix-2.28.3/nix-2.28.3-x86_64-linux.tar.xz \
+    nix.tar.xz 85d1847d06d5d56167796d3f61cd992908de84584db3e700da031a782b59ea22
+  mkdir "$tmp/nix"
+  tar -xJf "$tmp/nix.tar.xz" -C "$tmp/nix" --strip-components=1
+  NIX_INSTALLER_NO_MODIFY_PROFILE=1 "$tmp/nix/install" --no-daemon --no-channel-add --no-modify-profile
+fi
+export PATH=/root/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH
+if ! xargs -r nix path-info < /etc/nativelink/nix-paths.txt >/dev/null 2>&1; then
+  (
+    python3 /etc/nativelink/gcs-proxy.py '${nix_cache_bucket}' nix 50053 &
+    proxy_pid=$!
+    trap 'kill "$proxy_pid"; wait "$proxy_pid" || true' EXIT
+    curl --silent --show-error --retry 10 --retry-connrefused --max-time 10 \
+      --output /dev/null http://127.0.0.1:50053/nix-cache-info
+    xargs -r nix copy --no-check-sigs --from 'http://127.0.0.1:50053?trusted=true' < /etc/nativelink/nix-paths.txt
+    xargs -r nix path-info < /etc/nativelink/nix-paths.txt
+  )
+fi
+chmod 0755 /nix
+
+%{ endif ~}
+for name in%{ if run_control } cache scheduler%{ endif }%{ for worker, config in workers } worker-${worker}%{ endfor }; do
+  id "nl-$name" >/dev/null 2>&1 || useradd --system --no-create-home --user-group "nl-$name"
+done
+%{ if run_control ~}
+chown nl-cache:nl-cache /srv/nativelink/cache
+%{ endif ~}
+%{ for worker, config in workers ~}
+chown nl-worker-${worker}:nl-worker-${worker} /srv/nativelink/worker-${worker}
+install -d -o nl-worker-${worker} -g nl-worker-${worker} \
+  /srv/nativelink/worker-${worker}/cas /srv/nativelink/worker-${worker}/dir
+%{ endfor ~}
+
+%{ if run_control ~}
+cat > /etc/systemd/system/nativelink-cache.service <<'UNIT'
+[Unit]
+Description=NativeLink regional cache
+RequiresMountsFor=/srv/nativelink/cache
+
+[Service]
+User=nl-cache
+ExecStart=/usr/local/bin/nativelink /etc/nativelink/cache.json5
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+MemoryLow=16G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/nativelink/cache
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/nativelink-scheduler.service <<'UNIT'
+[Unit]
+Description=NativeLink regional scheduler
+Wants=nativelink-cache.service
+After=nativelink-cache.service
+
+[Service]
+User=nl-scheduler
+ExecStart=/usr/local/bin/nativelink /etc/nativelink/scheduler.json5
+Restart=on-failure
+RestartSec=5
+MemoryLow=4G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+%{ endif ~}
+%{ if length(workers) > 0 ~}
+cat > /etc/systemd/system/nativelink-worker@.service <<'UNIT'
+[Unit]
+Description=NativeLink regional worker %i
+%{ if run_control ~}
+Wants=nativelink-scheduler.service
+After=nativelink-scheduler.service
+%{ else ~}
+Wants=network-online.target
+After=network-online.target
+%{ endif ~}
+RequiresMountsFor=/srv/nativelink/worker-%i
+
+[Service]
+User=nl-worker-%i
+ExecStart=/usr/local/bin/nativelink /etc/nativelink/worker-%i.json5
+Restart=on-failure
+RestartSec=5
+MemoryHigh=32G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost%{ if worker_address != "127.0.0.1" } ${worker_address}/32%{ endif }
+# NativeLink recreates its action directory when the worker starts.
+ReadWritePaths=/srv/nativelink/worker-%i
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+%{ for worker, cpus in worker_cpus ~}
+install -d /etc/systemd/system/nativelink-worker@${worker}.service.d
+cat > /etc/systemd/system/nativelink-worker@${worker}.service.d/cpu.conf <<'UNIT'
+[Service]
+CPUQuota=${cpus}00%
+UNIT
+%{ endfor ~}
+
+%{ endif ~}
+systemctl daemon-reload
+systemctl enable --now%{ if run_control } nativelink-cache.service nativelink-scheduler.service%{ endif }%{ for worker, config in workers } nativelink-worker@${worker}.service%{ endfor }

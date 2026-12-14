@@ -1,0 +1,20 @@
+{
+  stores: [
+    { name: "CAS", grpc: { instance_name: "", endpoints: [{ address: "grpc://127.0.0.1:50051" }], store_type: "cas" } },
+    { name: "AC", grpc: { instance_name: "", endpoints: [{ address: "grpc://127.0.0.1:50051" }], store_type: "ac" } },
+  ],
+  schedulers: [{
+    name: "MAIN_SCHEDULER",
+    simple: { supported_platform_properties: { cpu_count: "minimum", OSFamily: "priority", "container-image": "priority", ISA: "exact" } },
+  }],
+  servers: [
+    { listener: { http: { socket_address: "0.0.0.0:50052" } },
+      services: {
+        ac: [{ ac_store: "AC" }],
+        execution: [{ cas_store: "CAS", scheduler: "MAIN_SCHEDULER" }],
+        capabilities: [{ remote_execution: { scheduler: "MAIN_SCHEDULER" } }],
+      } },
+    { listener: { http: { socket_address: "127.0.0.1:50061", max_decoding_message_size: 67108864 } },
+      services: { worker_api: { scheduler: "MAIN_SCHEDULER" }, health: {} } },
+  ],
+}

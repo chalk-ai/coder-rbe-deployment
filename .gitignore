@@ -1,0 +1,9 @@
+.terraform/
+.terraform-rbe/
+*.tfstate*
+*.tfplan
+*.tfvars
+!environments/canary-central.tfvars
+!environments/rbe.tfvars
+*.tfvars.json
+crash.log

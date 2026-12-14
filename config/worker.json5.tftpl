@@ -1,0 +1,27 @@
+{
+  stores: [
+    { name: "CAS", grpc: { instance_name: "", endpoints: [{ address: "grpc://${worker_address}:50051" }], store_type: "cas" } },
+    { name: "AC", grpc: { instance_name: "", endpoints: [{ address: "grpc://${worker_address}:50051" }], store_type: "ac" } },
+    { name: "WORKER_FAST_SLOW_STORE",
+      fast_slow: {
+        fast: { filesystem: { content_path: "/srv/nativelink/worker-${worker}/cas/content", temp_path: "/srv/nativelink/worker-${worker}/cas/tmp", eviction_policy: { max_bytes: 120000000000 } } },
+        fast_direction: "get",
+        slow: { ref_store: { name: "CAS" } },
+      } },
+  ],
+  workers: [{
+    local: {
+      worker_api_endpoint: { uri: "grpc://${worker_address}:50061" },
+      cas_fast_slow_store: "WORKER_FAST_SLOW_STORE",
+      upload_action_result: { ac_store: "AC" },
+      work_directory: "/srv/nativelink/worker-${worker}/dir",
+      platform_properties: {
+        cpu_count: { values: ["${cpus}"] },
+        OSFamily: { values: ["linux"] },
+        "container-image": { values: [""] },
+        ISA: { values: ["x86-64"] },
+      },
+    },
+  }],
+  servers: [],
+}
